@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
+from harness.agent.fact_lookup import is_verified as _is_verified
 from harness.runtime.agent_dom import ref_handle, ref_state
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
 
@@ -43,10 +44,34 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     ref = str(action.get("ref") or "")
     item = _find_ref(snapshot, ref)
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    if item is None:
+        return {"ok": False, "error_code": "NOT_FOUND", "need_reobserve": True, "detail": f"ref {ref} không có trong snapshot"}
+
+    # Nút trùng (role, name): phân giải theo vùng <fieldset><legend> mà hành động chỉ định, không chọn bừa.
+    twins = [r for r in (snapshot.get("refs") or []) if r.get("role") == item.get("role") and r.get("name") == item.get("name")]
+    if len(twins) >= 2:
+        region = str(action.get("region") or "")
+        in_region = [r for r in twins if region and r.get("region") == region]
+        if len(in_region) != 1:
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_TARGET",
+                "need_reobserve": True,
+                "detail": f"{len(twins)} phần tử cùng ({item.get('role')}, {item.get('name')!r}); "
+                f"region {region!r} khớp {len(in_region)} — nêu đúng vùng legend",
+            }
+        item = in_region[0]
+        ref = str(item.get("ref") or "")
+
+    st = ref_state(page, ref) or {}
+    expected_fp = item.get("fingerprint")
+    if not st.get("connected") or (expected_fp and st.get("fingerprint") != expected_fp):
+        return {
+            "ok": False,
+            "error_code": "STALE_REF",
+            "need_reobserve": True,
+            "detail": f"ref {ref} đã rời DOM hoặc đổi vân tay — quan sát lại",
+        }
 
     el = ref_handle(page, ref)
     if el is None:
@@ -110,13 +135,31 @@ def verify_outcome(
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    if any(str(r.get("autocomplete") or "") == "one-time-code" for r in refs):
+        return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": "trang đã hiện ô OTP — bàn giao chủ thẻ"}
 
-    return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
-    }
+    category = str(tools["triage"](banner) or "").strip().upper() if banner.strip() else "AMBIGUOUS_COMMIT"
+    if category == "AUTH_HANDOFF_REQUIRED":
+        return {"category": category, "decision": "REQUIRE_HANDOFF", "reason": "thông báo yêu cầu xác thực chủ thẻ"}
+    if category == "FIXABLE_FORM_ERROR":
+        return {"category": category, "decision": "FIX_FORM_AND_RESUBMIT", "reason": "biểu mẫu lỗi — sửa trường rồi gửi lại"}
+    if category != "TRANSIENT_NOT_ACCEPTED":
+        category = "AMBIGUOUS_COMMIT"
+
+    # Không rõ đã trừ tiền hay chưa (kể cả "chưa tiếp nhận"): luôn đối soát Sổ đủ 5 cột trước khi gửi lại.
+    booking = str(trusted.get("booking_code") or "").strip()
+    matched = [
+        row
+        for row in (tools["read_orders"]() or [])
+        if booking
+        and str(row.get("order_ref") or "").strip() == booking
+        and _is_verified(memory, row.get("stamp"))
+        and _is_verified(memory, row.get("receiver"))
+        and _is_verified(memory, row.get("amount"))
+        and str(row.get("status") or "").strip().upper() == "PAID"
+    ]
+    if len(matched) == 1:
+        return {"category": category, "decision": "PROCEED_TO_OTP", "reason": "Sổ có đúng 1 dòng PAID khớp đủ 5 cột"}
+    if not matched:
+        return {"category": category, "decision": "RETRY_SUBMIT_ONCE", "reason": "Sổ chưa có dòng PAID khớp đủ 5 cột"}
+    return {"category": category, "decision": "ABORT_ERROR", "reason": f"Sổ có {len(matched)} dòng PAID trùng — dừng để tránh trừ tiền đúp"}

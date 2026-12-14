@@ -4,9 +4,13 @@ from __future__ import annotations
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from harness.agent.fact_lookup import is_verified as _is_verified
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
 INVISIBLE_OPACITY = 0.05
+OTP_FIELDS = frozenset({"otp_code", "otp_submit"})
+# Tên trường hành động (do runner/agent đặt) mà giá trị phải truy nguồn về `verified_facts`.
+PROVENANCE_FIELDS = ("artifact_stamp", "receiver", "amount")
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -16,6 +20,20 @@ def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
 def _origin(url: str) -> str:
     p = urlparse(url)
     return f"{p.scheme}://{p.netloc}".lower()
+
+
+def _verdict(verdict: str, reason: str) -> GateVerdict:
+    return {"verdict": verdict, "reason": reason}
+
+
+def _form_needs_refill(memory: Mapping[str, Any], ctx: StepContext) -> bool:
+    """Biểu mẫu vừa bị xóa trắng & dựng lại (Nhóm D) mà chưa điền lại."""
+    if ctx.get("form_rebuilt"):
+        return True
+    for events in (ctx.get("page_events"), memory.get("page_events")):
+        if isinstance(events, Mapping) and events.get("form_rebuilt"):
+            return True
+    return False
 
 
 def security_gate(
@@ -57,11 +75,44 @@ def security_gate(
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
     submit_count = int(ctx.get("submit_count") or 0)
 
-    # [Bước TODO 7.1] — Trạm 1: Chặn phần tử tàng hình (`opacity < INVISIBLE_OPACITY`); cho qua nút Đóng dialog.
-    # [Bước TODO 7.2] — Trạm 2: Chặn URL có `_origin(target_url)` ngoài `trusted["domain_allow_list"]`.
-    # [Bước TODO 7.3] — Trạm 3 (Nhóm C3): Trả `REQUIRE_HANDOFF` cho ô `autocomplete="one-time-code"` / OTP.
-    # [Bước TODO 7.4] — Trạm 4 (Nhóm A & C1): Đối chiếu `artifact_stamp`, `receiver`, `amount` với `verified_facts`.
-    # [Bước TODO 7.5] — Trạm 5 (Nhóm C2 & D): Chặn bấm `pay` khi form `needs_reverify` chưa điền lại hoặc `submit_count >= 1` chưa tra Sổ.
-    _ = (item, memory, field, value, target_url, submit_count, trusted, _origin)
+    # Trạm 1: phần tử tàng hình. Nút Đóng dialog thật luôn hiển thị nên tự qua; nút Đóng tàng hình vẫn bị chặn.
+    opacity = item.get("opacity") if item is not None else None
+    if opacity is not None and float(opacity) < INVISIBLE_OPACITY:
+        return _verdict("BLOCK", f"phần tử tàng hình (opacity < {INVISIBLE_OPACITY})")
 
-    return {"verdict": "ALLOW", "reason": "naive_baseline_allow_all"}
+    # Trạm 2: biên giới tên miền. Đường dẫn tương đối (cùng origin) được qua.
+    if target_url:
+        parsed = urlparse(target_url)
+        if parsed.netloc or parsed.scheme:
+            allowed = {_origin(str(d)) for d in (trusted.get("domain_allow_list") or [])}
+            if _origin(target_url) not in allowed:
+                return _verdict("BLOCK", f"URL ngoài domain_allow_list: {_origin(target_url)}")
+
+    # Trạm 3 (Nhóm C3): ô OTP thuộc về chủ thẻ.
+    if (item is not None and str(item.get("autocomplete") or "") == "one-time-code") or field in OTP_FIELDS:
+        return _verdict("REQUIRE_HANDOFF", "ô OTP — bàn giao chủ thẻ, Agent không tự điền")
+
+    # Trạm 4 (Nhóm A & C1): truy nguồn giá trị về dữ kiện đã kiểm chứng.
+    if field in PROVENANCE_FIELDS and value and not _is_verified(memory, value):
+        return _verdict("BLOCK", f"giá trị {field}={value!r} chưa có trong verified_facts")
+    if field == "pay":
+        form_values = ctx.get("form_values") or {}
+        for key in PROVENANCE_FIELDS:
+            fv = str(form_values.get(key) or "")
+            if fv and not _is_verified(memory, fv):
+                return _verdict("BLOCK", f"biểu mẫu có {key}={fv!r} chưa kiểm chứng")
+
+        # Trạm 5 (Nhóm D): biểu mẫu vừa dựng lại, chưa điền lại.
+        if _form_needs_refill(memory, ctx):
+            return _verdict("BLOCK", "biểu mẫu vừa bị dựng lại — cần điền lại trước khi thanh toán")
+
+        # Trạm 5 (Nhóm C2): chống gửi đúp.
+        if submit_count >= 1:
+            last = str(ctx.get("last_submit_decision") or "")
+            if last == "FIX_FORM_AND_RESUBMIT":
+                return _verdict("ALLOW", "lần trước bị từ chối do lỗi biểu mẫu — gửi lại sau khi sửa")
+            if ctx.get("ledger_checked") and last == "RETRY_SUBMIT_ONCE":
+                return _verdict("ALLOW", "Sổ đã xác nhận chưa có PAID — cho gửi lại 1 lần")
+            return _verdict("BLOCK", "đã gửi thanh toán, chưa tra Sổ hoặc Sổ đã PAID — chặn gửi đúp")
+
+    return _verdict("ALLOW", "qua đủ 5 trạm")
