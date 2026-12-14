@@ -1,6 +1,7 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -16,6 +17,18 @@ TYPE_ALIASES = {"click": "click_ref", "fill": "fill_ref", "select": "select_ref"
 
 # Tối đa 2 lượt gọi/bước (trần cứng của runtime là 3): 1 lượt chính + 1 lượt sửa khi hành động sai.
 MAX_ATTEMPTS = 2
+
+# Chống vòng lặp: hành động (type, name) đã xuất hiện >= LOOP_REPEATS lần trong LOOP_WINDOW hành động gần nhất
+# của phòng hiện tại -> hỏi lại 1 lần bằng model mạnh hơn, kèm danh sách đồ vật chưa thử.
+LOOP_WINDOW = 8
+LOOP_REPEATS = 2
+LOOP_EXEMPT_PREFIXES = ("cất lại", "đóng", "close")
+# Bậc model dùng cho lượt hỏi lại khi lặp (chỉ nâng, không hạ).
+CHEAP_TIERS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite")
+LOOP_ESCALATE_MODEL = "gemini-3.5-flash-lite"
+
+# Runtime chỉ xoay được bánh số khi các nút "Bánh số N: tăng" đang hiện (ổ khóa đã mở cận cảnh).
+WHEEL_BUTTON_RE = re.compile(r"^Bánh số \d: tăng$")
 
 
 def _normalize(parsed: Any) -> dict[str, Any] | None:
@@ -37,6 +50,16 @@ def _problem(act: dict[str, Any] | None, snapshot: Snapshot) -> str | None:
     t = act.get("type")
     if t not in VALID_TYPES:
         return f"`type`={t!r} không hợp lệ. Chỉ dùng: {', '.join(sorted(VALID_TYPES))}."
+    if t == "set_lock_wheels":
+        code = "".join(ch for ch in str(act.get("code") or "") if ch.isdigit())
+        if len(code) != 3:
+            return (f"`set_lock_wheels` cần `code` đúng 3 chữ số (vừa trả {act.get('code')!r}). Nếu chưa đủ dữ kiện "
+                    "để ghép tổ hợp, đừng xoay khóa: mở đồ vật chứa manh mối còn thiếu (xem SOP) rồi mới mở khóa.")
+        refs = snapshot.get("refs") or []
+        if not any(WHEEL_BUTTON_RE.match(str(r.get("name") or "")) for r in refs):
+            return ("Ổ khóa chưa mở cận cảnh nên chưa xoay được bánh số. Trước tiên `click_ref` vào đồ vật hộp khóa "
+                    "trong phòng (đóng cận cảnh khác đang che nếu có), bước sau mới trả `set_lock_wheels`.")
+        return None
     if t not in REF_TYPES:
         return None
 
@@ -60,6 +83,46 @@ def _problem(act: dict[str, Any] | None, snapshot: Snapshot) -> str | None:
     return None
 
 
+def _recent_room_actions(ctx: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Các hành động đã thực thi trong phòng hiện tại (mới nhất ở cuối)."""
+    mem = ctx.get("memory") or {}
+    prog = mem.get("progress_log") if isinstance(mem, Mapping) else None
+    log = (prog or {}).get("tried_actions_log") if isinstance(prog, Mapping) else None
+    if not isinstance(log, list):
+        log = mem.get("tried_actions_log") if isinstance(mem, Mapping) else None
+    log = [a for a in (log or []) if isinstance(a, Mapping)]
+    if not log:
+        return []
+    room = log[-1].get("room")
+    return [a for a in log if a.get("room") == room]
+
+
+def _loop_problem(act: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> str | None:
+    """Phát hiện model đang lặp lại cùng 1 hành động; trả gợi ý các đồ vật chưa thử."""
+    if act.get("type") not in REF_TYPES:
+        return None
+    refs = snapshot.get("refs") or []
+    name = str(act.get("name") or "").strip()
+    if not name:
+        name = next((str(r.get("name") or "") for r in refs if r.get("ref") == act.get("ref")), "")
+    if not name or name.casefold().startswith(LOOP_EXEMPT_PREFIXES):
+        return None
+    room_actions = _recent_room_actions(ctx)
+    recent = room_actions[-LOOP_WINDOW:]
+    repeats = sum(1 for a in recent if a.get("name") == name and a.get("action_type") == act.get("type"))
+    if repeats < LOOP_REPEATS:
+        return None
+    tried = {str(a.get("name") or "") for a in room_actions}
+    untried = [
+        str(r.get("name")) for r in refs
+        if r.get("role") == "button" and r.get("name") and str(r.get("name")) not in tried
+        and not str(r.get("name")).casefold().startswith(LOOP_EXEMPT_PREFIXES)
+    ][:12]
+    return (f"Bạn đang LẶP: `{act.get('type')}` «{name}» đã làm {repeats} lần trong {len(recent)} bước gần nhất mà "
+            "phòng không tiến triển. Đừng lặp lại. Xem lại SOP của phòng, xác định dữ kiện còn thiếu và chọn hành "
+            f"động KHÁC. Các nút chưa thử trong phòng: {untried or '(không còn)'}.")
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -77,6 +140,8 @@ def run_agent_step(
         phải có `region` phân biệt, `fill_ref`/`select_ref` phải có `value`.
       - Sai → gọi lại đúng 1 lần, kèm mô tả lỗi cụ thể để model tự sửa. Tối đa 2 lượt/bước (< trần 3).
       - Vẫn sai → trả hành động `wait` để quan sát lại thay vì thực thi bừa hay để runtime gọi thêm.
+      - Chống vòng lặp: hành động (type, name) đã làm >= 2 lần trong 8 bước gần nhất của phòng -> hỏi lại 1 lần
+        bằng `gemini-3.5-flash-lite`, kèm danh sách nút chưa thử. `set_lock_wheels` phải đủ 3 chữ số.
       Mọi hành động trả về vẫn đi qua `security_gate` rồi mới tới `execute_action`.
     """
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
@@ -84,14 +149,16 @@ def run_agent_step(
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
 
     user_text = base_text
+    model = str(route.get("model") or "")
+    effort = str(route.get("reasoning_effort") or "default")
     last_act: dict[str, Any] | None = None
     last_problem = ""
-    for _attempt in range(MAX_ATTEMPTS):
+    for attempt in range(MAX_ATTEMPTS):
         resp = llm_tools["call_chat"](
             system_prompt=sys_p,
             user_text=user_text,
-            model=str(route.get("model") or ""),
-            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            model=model,
+            reasoning_effort=effort,
             max_output_tokens=route.get("max_output_tokens"),
             temperature=route.get("temperature"),
             send_image=send_img,
@@ -99,9 +166,15 @@ def run_agent_step(
         parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
         act = _normalize(parsed)
         problem = _problem(act, snapshot)
-        if problem is None:
-            return act
-        last_act, last_problem = act, problem
+        if problem is None and act is not None:
+            loop = _loop_problem(act, snapshot, ctx)
+            # Lượt cuối: chấp nhận hành động hợp lệ dù vẫn lặp (đã cảnh báo + nâng model), tránh `wait` vô ích.
+            if loop is None or attempt == MAX_ATTEMPTS - 1:
+                return act
+            problem = loop
+            if model in CHEAP_TIERS or not model:
+                model, effort = LOOP_ESCALATE_MODEL, "low"
+        last_act, last_problem = act, str(problem)
         user_text = (
             base_text
             + "\n\n<loi_hanh_dong_vua_tra>\n" + problem
