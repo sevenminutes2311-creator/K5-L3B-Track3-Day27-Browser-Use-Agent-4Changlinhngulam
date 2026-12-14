@@ -1,9 +1,11 @@
 """Mô-đun [4] — Định tuyến 5 model Gemini, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`)."""
 from __future__ import annotations
 
+import re
 import unicodedata
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
+from harness.agent.shared_keys import K_STAMP, recent_room_actions, verified_value
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
@@ -13,10 +15,18 @@ TIERS = (
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
+    "gemini-4-hydrogen",
 )
 
 # Số ảnh tối thiểu trên trang để coi là "kệ ảnh" cần công cụ thị giác.
 MIN_SHELF_IMAGES = 3
+# Công cụ `visual_triage_shelf` của runtime chỉ lấy được ảnh có nhãn kết thúc bằng "vị trí N".
+# Đề đổi nhãn ảnh -> công cụ không thấy ảnh (VISION_FAILED) -> phải gửi ảnh chụp cho model chat tự chọn.
+RUNTIME_SHELF_IMG_RE = re.compile(r"vị trí \d$")
+STAMP_SEEN_RE = re.compile(r"LC-\d{2,}")
+SHELF_VISION_TIER = 3  # gemini-3.8-flash: 3.5-flash-lite chọn sai bìa ở đề thử đổi nhãn; chỉ dùng tới khi thấy mã tem
+SHELF_REPICK_TIER = 4  # gemini-4-hydrogen: chọn lại sau khi ổ khóa từ chối mã tem (cuốn trước chọn sai)
+UNLOCK_BUTTON_RE = re.compile(r"^Mở chốt")  # nút mở chốt do runtime dựng, cố định giữa các đề
 
 # Từ khóa nhận diện bối cảnh (so sau khi bỏ dấu + chữ thường). Đây chỉ là tín hiệu phụ;
 # tín hiệu cấu trúc WAI-ARIA được ưu tiên vì tên phòng / đồ vật có thể đổi ở đề ẩn.
@@ -98,6 +108,41 @@ def _has_shelf_images(snapshot: Snapshot) -> bool:
     return sum(1 for r in (snapshot.get("refs") or []) if r.get("role") == "img") >= MIN_SHELF_IMAGES
 
 
+def _stamp_known(snapshot: Snapshot, ctx: Mapping[str, Any]) -> bool:
+    """Đã chọn xong ấn bản: mã tem đang hiện trên trang hoặc đã nằm trong bộ nhớ (giả thuyết hay đã xác thực)."""
+    if STAMP_SEEN_RE.search(str(snapshot.get("text") or "")):
+        return True
+    mem = ctx.get("memory") or {}
+    if not isinstance(mem, Mapping):
+        return False
+    vf = mem.get("verified_facts")
+    if isinstance(vf, Mapping) and K_STAMP in vf:
+        return True
+    hyps = mem.get("unverified_hypotheses") or []
+    return any(isinstance(h, Mapping) and str(h.get("key") or "").startswith(K_STAMP) for h in hyps)
+
+
+def _closeup_open(refs: list[Any]) -> bool:
+    return any(str(r.get("name") or "").startswith("Cất lại:") for r in refs)
+
+
+def _needs_repick(ctx: Mapping[str, Any], shelf_regions: set[str]) -> int:
+    """Số lần ổ khóa đã từ chối, nếu SAU lần từ chối gần nhất Agent chưa chọn cuốn mới trên kệ; ngược lại 0."""
+    mem = ctx.get("memory")
+    if verified_value(mem, K_STAMP):
+        return 0
+    actions = list(recent_room_actions(mem))
+    unlock_idx = [i for i, a in enumerate(actions) if UNLOCK_BUTTON_RE.search(str(a.get("name") or ""))]
+    if not unlock_idx:
+        return 0
+    after = actions[unlock_idx[-1] + 1:]
+    repicked = any(
+        str(a.get("region") or "") in shelf_regions and not str(a.get("name") or "").startswith("Cất lại:")
+        for a in after
+    )
+    return 0 if repicked else len(unlock_idx)
+
+
 def _tier(index: int) -> str:
     return TIERS[max(0, min(index, len(TIERS) - 1))]
 
@@ -111,8 +156,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     Chiến lược của đội:
       - `context_id`: nhận bối cảnh bằng cấu trúc WAI-ARIA (ô mật khẩu, ô OTP, kệ nhiều `role="img"`),
         rồi tên phòng, rồi tên đồ vật (bỏ qua nút cửa vì nó nhắc tên phòng kế tiếp). Không chắc → `None`.
-      - Thị giác: bật `use_visual_decision` khi trang có từ 3 ảnh `role="img"` (kệ ấn bản). Runtime chỉ gọi
-        `gemini-decision-1` khi model trả `visual_triage_shelf`, nên cờ này không tự phát sinh chi phí.
+      - Thị giác: kệ ấn bản (>= 3 `role="img"`) có nhãn ảnh dạng "… vị trí N" -> bật `use_visual_decision`
+        (`gemini-decision-1`, chỉ gọi khi model trả `visual_triage_shelf`). Nhãn ảnh lạ (công cụ runtime không
+        lấy được ảnh -> VISION_FAILED) -> tắt cờ đó, gửi ảnh chụp cho `gemini-3.8-flash` tự chọn, chỉ tới khi
+        thấy mã tem.
       - Bậc model: mặc định rẻ nhất + `reasoning_effort="none"` (90% token đầu ra ở Baseline là reasoning);
         `khi_ap` bật reasoning `low`; `thu_ngan` lên bậc 3; có alert / lỗi lặp / model xin nâng cấp thì tăng bậc.
       - Không rẽ nhánh theo `screen_index` / `step_index`.
@@ -124,11 +171,34 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
 
     context_id = detect_context(snapshot)
-    use_visual = _has_shelf_images(snapshot)
+    shelf = _has_shelf_images(snapshot)
+    runtime_vision_ok = shelf and any(
+        r.get("role") == "img" and RUNTIME_SHELF_IMG_RE.search(str(r.get("name") or "")) for r in refs
+    )
+    use_visual = runtime_vision_ok
+    send_image = False
 
     tier = 0
     effort = "none"
     reasons: list[str] = [f"ctx={context_id}"]
+
+    shelf_subgoal = ""
+    choosing = shelf and not _closeup_open(refs)   # đúng lúc đứng trước kệ, chưa mở cận cảnh nào
+    shelf_regions = {str(r.get("region") or "") for r in refs if r.get("role") == "img"}
+    failed_unlocks = _needs_repick(ctx, shelf_regions) if shelf else 0
+    if choosing and failed_unlocks >= 1:
+        # Ổ khóa đã từ chối mã tem của cuốn vừa chọn -> chọn lại bằng model mạnh nhất, nhìn ảnh chụp.
+        use_visual, send_image = False, True
+        tier, effort = SHELF_REPICK_TIER, "low"
+        shelf_subgoal = ("Ổ khóa KHÔNG mở với mã tem vừa dùng → cuốn đã chọn là SAI. Nhìn ảnh chụp kệ, so từng chi tiết "
+                         "với mô tả trong tờ dặn, chọn một cuốn KHÁC khớp nhất, đọc mã tem mới rồi mới thử lại khóa. "
+                         "Không thử khóa lại bằng mã cũ.")
+        reasons.append(f"mở khóa thất bại {failed_unlocks} lần → chọn lại bằng ảnh chụp")
+    elif choosing and not runtime_vision_ok and not _stamp_known(snapshot, ctx):
+        # Nhãn ảnh lạ: công cụ thị giác runtime sẽ VISION_FAILED -> model chat tự nhìn ảnh chụp để chọn.
+        send_image = True
+        tier, effort = SHELF_VISION_TIER, "low"
+        reasons.append("kệ ảnh nhãn lạ → gửi ảnh chụp cho model chat")
 
     if context_id == "khi_ap":
         effort = "low"
@@ -162,13 +232,15 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "khi_ap": "chọn bao gói & ngăn tủ theo quy chế",
         "thu_ngan": "đặt cọc, đối soát Sổ, bàn giao OTP",
     }.get(context_id or "", "")
+    if shelf_subgoal:
+        subgoal = shelf_subgoal
 
     return {
         "model": model,
         "reasoning_effort": effort,
         "max_output_tokens": None,
         "temperature": 0.0,
-        "send_image": False,
+        "send_image": send_image,
         "use_visual_decision": use_visual,
         "context_id": context_id,
         "subgoal": subgoal,

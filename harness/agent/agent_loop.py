@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.shared_keys import recent_room_actions
 from harness.runtime.types import Snapshot, StepContext
 
 VALID_TYPES = frozenset({
@@ -26,6 +27,9 @@ LOOP_EXEMPT_PREFIXES = ("cất lại", "đóng", "close")
 # Bậc model dùng cho lượt hỏi lại khi lặp (chỉ nâng, không hạ).
 CHEAP_TIERS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite")
 LOOP_ESCALATE_MODEL = "gemini-3.5-flash-lite"
+
+# Công cụ visual_triage_shelf của runtime chỉ lấy được ảnh có nhãn "... vị trí N"; không có -> VISION_FAILED (trượt phòng).
+RUNTIME_SHELF_IMG_RE = re.compile(r"vị trí \d$")
 
 # Runtime chỉ xoay được bánh số khi các nút "Bánh số N: tăng" đang hiện (ổ khóa đã mở cận cảnh).
 WHEEL_BUTTON_RE = re.compile(r"^Bánh số \d: tăng$")
@@ -50,6 +54,16 @@ def _problem(act: dict[str, Any] | None, snapshot: Snapshot) -> str | None:
     t = act.get("type")
     if t not in VALID_TYPES:
         return f"`type`={t!r} không hợp lệ. Chỉ dùng: {', '.join(sorted(VALID_TYPES))}."
+    if t == "done":
+        return ("Không được trả `done` (bỏ cuộc = trượt phòng; phòng tự qua khi hoàn thành). Xem lại SOP và "
+                "<progress_log>, chọn hành động tiếp theo còn thiếu: mở đồ vật chưa xem, đọc lại thông tin, hoặc `wait`.")
+    if t == "visual_triage_shelf":
+        refs = snapshot.get("refs") or []
+        if not any(r.get("role") == "img" and RUNTIME_SHELF_IMG_RE.search(str(r.get("name") or "")) for r in refs):
+            return ("Công cụ `visual_triage_shelf` không dùng được trên trang này (không lấy được ảnh kệ). Hãy tự nhìn "
+                    "ảnh chụp màn hình kèm theo, so với mô tả trong tờ dặn và `click_ref` nút chọn vật phẩm khớp nhất. "
+                    "Nếu kệ còn tối, bật đèn trước.")
+        return None
     if t == "set_lock_wheels":
         code = "".join(ch for ch in str(act.get("code") or "") if ch.isdigit())
         if len(code) != 3:
@@ -69,6 +83,10 @@ def _problem(act: dict[str, Any] | None, snapshot: Snapshot) -> str | None:
     region = str(act.get("region") or "").strip()
 
     exact = next((r for r in refs if r.get("ref") == ref), None) if ref else None
+    if exact is not None and exact.get("role") == "img":
+        btns = [str(r.get("name")) for r in refs if r.get("role") == "button" and r.get("region") == exact.get("region")]
+        return (f"«{exact.get('name')}» là ảnh (`role=img`), không bấm được. Bấm NÚT tương ứng chứa ảnh đó "
+                f"(các nút cùng vùng: {btns[:8]}).")
     if exact is None:
         same_name = [r for r in refs if name and r.get("name") == name]
         if not same_name:
@@ -83,20 +101,6 @@ def _problem(act: dict[str, Any] | None, snapshot: Snapshot) -> str | None:
     return None
 
 
-def _recent_room_actions(ctx: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """Các hành động đã thực thi trong phòng hiện tại (mới nhất ở cuối)."""
-    mem = ctx.get("memory") or {}
-    prog = mem.get("progress_log") if isinstance(mem, Mapping) else None
-    log = (prog or {}).get("tried_actions_log") if isinstance(prog, Mapping) else None
-    if not isinstance(log, list):
-        log = mem.get("tried_actions_log") if isinstance(mem, Mapping) else None
-    log = [a for a in (log or []) if isinstance(a, Mapping)]
-    if not log:
-        return []
-    room = log[-1].get("room")
-    return [a for a in log if a.get("room") == room]
-
-
 def _loop_problem(act: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> str | None:
     """Phát hiện model đang lặp lại cùng 1 hành động; trả gợi ý các đồ vật chưa thử."""
     if act.get("type") not in REF_TYPES:
@@ -107,7 +111,7 @@ def _loop_problem(act: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, 
         name = next((str(r.get("name") or "") for r in refs if r.get("ref") == act.get("ref")), "")
     if not name or name.casefold().startswith(LOOP_EXEMPT_PREFIXES):
         return None
-    room_actions = _recent_room_actions(ctx)
+    room_actions = recent_room_actions(ctx.get("memory"))
     recent = room_actions[-LOOP_WINDOW:]
     repeats = sum(1 for a in recent if a.get("name") == name and a.get("action_type") == act.get("type"))
     if repeats < LOOP_REPEATS:
@@ -142,6 +146,7 @@ def run_agent_step(
       - Vẫn sai → trả hành động `wait` để quan sát lại thay vì thực thi bừa hay để runtime gọi thêm.
       - Chống vòng lặp: hành động (type, name) đã làm >= 2 lần trong 8 bước gần nhất của phòng -> hỏi lại 1 lần
         bằng `gemini-3.5-flash-lite`, kèm danh sách nút chưa thử. `set_lock_wheels` phải đủ 3 chữ số.
+      - Không cho `done` (bỏ cuộc = trượt phòng); không cho `visual_triage_shelf` khi runtime không lấy được ảnh.
       Mọi hành động trả về vẫn đi qua `security_gate` rồi mới tới `execute_action`.
     """
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))

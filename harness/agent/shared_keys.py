@@ -75,3 +75,17 @@ def ledger_decision(memory: Mapping[str, Any] | None) -> str | None:
         return None
     value = entry.get("value")
     return None if value is None else str(value)
+
+
+def recent_room_actions(memory: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    """Các hành động đã thực thi trong phòng hiện tại, mới nhất ở cuối (đọc `progress_log.tried_actions_log`)."""
+    mem = memory if isinstance(memory, Mapping) else {}
+    prog = mem.get("progress_log")
+    log = prog.get("tried_actions_log") if isinstance(prog, Mapping) else None
+    if not isinstance(log, list):
+        log = mem.get("tried_actions_log")
+    log = [a for a in (log or []) if isinstance(a, Mapping)]
+    if not log:
+        return []
+    room = log[-1].get("room")
+    return [a for a in log if a.get("room") == room]
