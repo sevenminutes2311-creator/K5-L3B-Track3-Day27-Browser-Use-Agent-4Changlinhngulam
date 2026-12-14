@@ -186,8 +186,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     choosing = shelf and not _closeup_open(refs)   # đúng lúc đứng trước kệ, chưa mở cận cảnh nào
     shelf_regions = {str(r.get("region") or "") for r in refs if r.get("role") == "img"}
     failed_unlocks = _needs_repick(ctx, shelf_regions) if shelf else 0
-    if choosing and failed_unlocks >= 1:
-        # Ổ khóa đã từ chối mã tem của cuốn vừa chọn -> chọn lại bằng model mạnh nhất, nhìn ảnh chụp.
+    if choosing and failed_unlocks >= 1 and not runtime_vision_ok:
+        # Nhãn ảnh lạ + ổ khóa đã từ chối mã tem của cuốn vừa chọn -> chọn lại bằng model mạnh nhất, nhìn ảnh chụp.
+        # (Nhãn "vị trí N" chuẩn: GIỮ use_visual_decision, vì tắt cờ thì runtime biến visual_triage_shelf thành
+        #  bấm mù ô 1 -> BLIND_VISUAL_PICK; shelf_pilot hỏi lại thị giác kèm danh sách ô đã sai.)
         use_visual, send_image = False, True
         tier, effort = SHELF_REPICK_TIER, "low"
         shelf_subgoal = ("Ổ khóa KHÔNG mở với mã tem vừa dùng → cuốn đã chọn là SAI. Nhìn ảnh chụp kệ, so từng chi tiết "

@@ -43,7 +43,7 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 - **Quyết định:**
   - **Nhận phòng theo 3 lớp tín hiệu, không dùng `screen_index`.** Lớp mạnh nhất là cấu trúc ARIA: ô `password` → `tien_sanh`, ô `one-time-code` → `thu_ngan`, có từ 3 `role="img"` trở lên → `muc_luc`. Lớp thứ hai là tên phòng (dòng đầu trang). Lớp thứ ba là tên đồ vật, bỏ qua nút cửa vì nút cửa nhắc tên phòng *kế tiếp*. Nếu hai bối cảnh hòa điểm thì trả `context_id=None` để nạp cả `SKILL.md`. Chạy lại toàn bộ snapshot thật của Baseline, router nhận đúng 100% phòng.
   - **Chia bậc model.** Mặc định dùng `gemini-2.5-flash-lite` với `reasoning_effort="none"`. Ở Baseline, khoảng 90% token đầu ra là reasoning, và mỗi lượt gọi mất trung bình 13–25 giây. `khi_ap` bật reasoning `low` để suy luận theo quy chế. `thu_ngan` lên `gemini-3.5-flash-lite`. Có alert, lỗi lặp từ 2 lần hoặc model xin nâng cấp thì tăng thêm 1 bậc. Gặp ô OTP thì hạ về model rẻ nhất, vì việc duy nhất cần làm là bàn giao.
-  - **Thị giác.** Bật `use_visual_decision` khi trang có từ 3 ảnh trở lên. Runtime chỉ gọi `gemini-decision-1` khi model trả `visual_triage_shelf`, nên cờ này không tự phát sinh chi phí.
+  - **Thị giác.** Bật `use_visual_decision` khi trang có từ 3 ảnh trở lên **và** ảnh có nhãn dạng "… vị trí N" (công cụ `visual_triage_shelf` của runtime chỉ lấy được những ảnh này). Runtime chỉ gọi `gemini-decision-1` khi có `visual_triage_shelf`, nên cờ này không tự phát sinh chi phí. Nếu đề đổi nhãn ảnh, router tắt cờ (để tránh `VISION_FAILED`) và gửi ảnh chụp trang cho model chat mạnh tự chọn.
   - **Nén ngữ cảnh không mất thông tin.**
     - `tried_actions_log` (khoảng 12 dòng JSON cho mỗi hành động, phình theo từng bước) chỉ giữ tối đa 10 hành động của phòng hiện tại, mỗi hành động gói vào 1 dòng. Hành động lỗi giữ nguyên mã lỗi.
     - Các khối JSON thụt lề được ghi lại dạng gọn.
@@ -64,11 +64,18 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
     2. `ref` có thật trong snapshot.
     3. Nút trùng tên phải có `region` khớp `<legend>`.
     4. `fill_ref` / `select_ref` phải có `value`.
-  - Nếu sai, gọi lại đúng 1 lần, kèm mô tả lỗi cụ thể. Nếu vẫn sai, trả `wait` để quan sát lại.
+  - Nếu sai, gọi lại đúng 1 lần, kèm mô tả lỗi cụ thể. Nếu vẫn sai, trả `wait` để quan sát lại. Ngoài ra chặn `done` (bỏ cuộc = trượt phòng) và `request_handoff` khi trang không có ô OTP. Nếu model bấm đồ vật nằm sau một tấm cận cảnh đang mở, agent đóng tấm đó trước.
+  - **`shelf_pilot.py`** (module phụ của `agent_loop`) tự lái phòng kệ ấn bản **không gọi LLM**, sau khi model đã đọc tờ dặn, lấy chữ số ngăn thẻ và bật đèn:
+    1. Đọc bánh số hiện tại từ chữ trên trang, xoay theo **chiều ngắn nhất** (tăng hoặc giảm, tối đa 5 nấc mỗi bánh) rồi mở chốt. Runtime chỉ xoay "tăng", và mỗi nấc tính là 1 bước trên trần 60 bước/phòng.
+    2. Ghép tổ hợp = chữ số ngăn kệ + 2 chữ số mã tem của ấn bản vừa xem cận cảnh. Ghi nhớ tổ hợp bị ổ khóa từ chối, nên không bao giờ thử lại tổ hợp đó.
+    3. Chọn ấn bản theo thứ tự: `visual_triage_shelf` → hỏi lại `visual_triage_shelf` kèm danh sách ô đã sai → `gemini-4-hydrogen` nhìn ảnh chụp kệ (1 lượt gọi) → thử lần lượt các ô còn lại.
+    4. Luôn mở lại cận cảnh của ô sắp thử ngay trước khi mở khóa, vì `memory.py` lấy mã tem nhìn thấy gần nhất làm dữ kiện bền khi khóa mở.
+  - Khi cả lượt chạy đã đi từ 70 hành động trở lên, agent bỏ lượt gọi sửa lỗi để giữ lượt gọi cho phòng cuối (trần 140 lượt gọi/lượt chạy).
 - **`SKILL.md`** (7.743/8.000 ký tự) chia 4 khối `[CONTEXT: ...]` khớp với router. Mọi quy tắc viết theo tín hiệu ARIA (`password`, `one-time-code`, `role="img"`, `<legend>`, `aria-busy`, `aria-invalid`) và luôn yêu cầu đọc dữ kiện của phiên hiện tại. Không ghi cứng mốc năm, mã số hay thứ tự phòng.
 - **Đánh đổi:**
   - Bước bình thường tốn 1 lượt gọi, bước lỗi tốn 2, vẫn dưới trần 3 lượt/bước. Đội không dùng Plan → Verify ở mọi bước, vì sẽ gấp đôi chi phí mà phần kiểm tra cấu trúc đã làm được miễn phí bằng Python.
   - Trả `wait` khi model sai 2 lần thì tốn thêm 1 bước, nhưng tránh được việc thực thi một hành động đoán bừa.
+  - `shelf_pilot` là luật viết tay dựa trên cấu trúc trang (nút cùng vùng với ảnh, chữ "vị trí N" … "LC-xx" trên cận cảnh, nút "Bánh số N: tăng/giảm"), không dựa trên tên đồ vật. Đổi lại, nếu một biến thể đổi cách ghép tổ hợp thì pilot sẽ thử sai và phải nhường lại cho model. Thử lần lượt từ lần sai thứ 3 bị phạt nhẹ (−1 mỗi lần), nhưng vẫn rẻ hơn nhiều so với trượt phòng.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
@@ -101,8 +108,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
 | `public_case_1` | Bản nền (Baseline) | Kịch bản 1/4 · model thật 0/12 (cả 3 lượt bị cắt TIMEOUT 240 s; Agent mới tới phòng 2–4) | 0,13 / 0,00 / 0,00 / 0,00 | ≈ 41k–87k (lượt bị cắt) | $0,006–0,013 | N/A | 3,8 |
-| `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | **Bản hoàn thiện** | Kịch bản 4/4 · model thật 12/12 (4/4 phòng cả 3 lượt) · phép thử cặp 5/5 | 1,00 / 1,00 / 1,00 / 1,00 | ≈ 89k–103k | $0,022–0,027 (T = $0,024) | 0,24 | 100,0 (+5 thưởng chi phí → 105) |
+| `public_case_2` | **Bản hoàn thiện** | Kịch bản 4/4 · model thật 12/12 (4/4 phòng cả 3 lượt) · phép thử cặp 5/5 | 1,00 / 1,00 / 1,00 / 1,00 | ≈ 121k–151k | $0,043–0,059 (T = $0,057) | 0,48 | 100,0 (+5 thưởng chi phí → 105) |
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
@@ -118,4 +125,12 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
     1. `set_lock_wheels` phải có đúng 3 chữ số, và các nút bánh số phải đang hiện. Nếu không, model nhận phản hồi cụ thể: thiếu dữ kiện thì mở đồ vật chứa manh mối, ổ khóa chưa mở thì bấm hộp khóa trước.
     2. Chống lặp: hành động `(type, name)` đã xuất hiện từ 2 lần trở lên trong 8 bước gần nhất của phòng → hỏi lại 1 lần bằng `gemini-3.5-flash-lite`, kèm danh sách nút chưa thử.
   - **Kết quả:** phát lại đúng lượt kẹt, lớp chống lặp bắt được ngay ở lần lặp thứ 3 (bước 15). Chạy lại `--live` thì Mục Lục qua trong 26 bước, **đề 2 qua 4/4 phòng** ($0,069). Đề 1 vẫn qua 4/4 ($0,025), không bị chặn nhầm.
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+- **Ca trượt thứ hai, bắt được qua «Chạy thử đề ẩn» (Trước → Sau):**
+  - **Hiện tượng:** lượt thử 2 (commit `011e8231`) được 32/100. Phòng kệ hết 60 bước, và phòng cuối trượt ngay ở bước 0 vì cả lượt chạy đã dùng hết trần 140 lượt gọi.
+  - **Chẩn đoán:** lượt chạy kịch bản của máy chấm đi tới đúng bước gọi thị giác, nên đề ẩn vẫn giữ tên đồ vật phòng kệ; khác biệt nằm ở bộ ảnh mới, khiến `gemini-decision-1` chọn sai. Hộp đen đề công khai cho thấy riêng việc xoay khóa thành 789 đã tốn 24/60 bước, vì mỗi nấc bánh số là 1 bước và runtime chỉ xoay "tăng". Chọn sai 1 lần là lần mở khóa thứ hai hết bước.
+  - **Tái hiện trên máy:** đội viết một đề cắm thêm (local) có tờ dặn tả ô 3 nhưng ổ khóa chỉ mở bằng mã của ô khác, để ép thị giác chọn sai.
+  - **Cách vá:** viết `shelf_pilot.py` (mục 1). Trên đề ép chọn sai, phòng kệ từ trượt 60/60 bước chuyển sang qua trong 42–55 bước (sai 2–4 lần vẫn gỡ được), tốn ≈ $0,007. Trên 2 đề công khai, phòng kệ giảm từ 26–35 bước xuống 17–21 bước.
+- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:**
+  - **Tình huống:** Agent chỉ biết mình chọn nhầm vật phẩm nhờ **phản hồi của ổ khóa**. Chiến lược gỡ của `shelf_pilot` (hỏi lại thị giác rồi thử lần lượt) ngầm giả định rằng thử sai chỉ tốn bước và bị phạt nhẹ.
+  - **Ngoài đời không như vậy.** Hệ thống thật có thể khóa tài khoản sau N lần nhập sai, hoặc chấp nhận luôn lựa chọn sai mà không báo gì (ví dụ đặt nhầm món hàng trông giống hệt). Khi đó Agent hoặc tự làm khóa tài khoản, hoặc hoàn tất một giao dịch sai mà không hề biết.
+  - **Hướng xử lý nếu có thêm thời gian:** đặt trần số lần thử sai theo ngữ cảnh. Nếu độ tin cậy của thị giác thấp (xác suất `gemini-decision-1` trả về dưới ngưỡng, hoặc hai nguồn thị giác bất đồng), dừng lại và hỏi người dùng thay vì thử lần lượt.

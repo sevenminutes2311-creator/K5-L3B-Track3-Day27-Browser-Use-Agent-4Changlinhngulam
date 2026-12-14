@@ -87,5 +87,10 @@ def recent_room_actions(memory: Mapping[str, Any] | None) -> list[Mapping[str, A
     log = [a for a in (log or []) if isinstance(a, Mapping)]
     if not log:
         return []
+    # Lấy đoạn LIÊN TIẾP cuối cùng cùng nhãn phòng: đề đổi tên đồ vật có thể làm runtime gắn nhãn rỗng cho
+    # nhiều phòng, lọc theo nhãn sẽ trộn hành động của các phòng khác nhau.
     room = log[-1].get("room")
-    return [a for a in log if a.get("room") == room]
+    start = len(log)
+    while start > 0 and log[start - 1].get("room") == room:
+        start -= 1
+    return log[start:]

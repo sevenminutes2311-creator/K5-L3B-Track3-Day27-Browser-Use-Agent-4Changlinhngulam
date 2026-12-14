@@ -154,6 +154,7 @@ STAMP_RE = re.compile(r"(?<![A-Za-z0-9])LC-\d{2,}(?!\d)")
 RECEIVER_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,}(?:-[A-Z0-9]+?)+(?=[^A-Za-z0-9-]|[A-Z][a-z]|$)")
 AMOUNT_RE = re.compile(r"\d{1,3}(?:[.,\s]\d{3})+|\d{4,}")
 WALLET_RE = re.compile(r"khay\s+ví|thẻ\s+ví|ví\s+thành\s+viên", re.IGNORECASE)
+WALLET_CARD_RE = re.compile(r"thẻ\s+ví\s+thành\s+viên", re.IGNORECASE)  # tiêu đề cố định của tấm thẻ ví
 RECEIVER_LABEL_RE = re.compile(r"tài\s+khoản\s+nhận\s+cọc", re.IGNORECASE)  # Sổ giao dịch chỉ ghi "Tài khoản nhận"
 AMOUNT_LABEL_RE = re.compile(r"mức\s+cọc(\s+quy\s+định)?", re.IGNORECASE)
 DRAWER_RE = re.compile(r"ngăn\s+kệ\s+số\s*:?\s*(\d)\b", re.IGNORECASE)
@@ -224,6 +225,23 @@ def _carry_durable_evidence(memory: dict[str, Any], text: str, step: int) -> Non
             ev["verified_at_step"] = ev.get("step")
 
 
+def _receiver_before_amount(text: str) -> str | None:
+    """Dự phòng khi đề đổi nhãn tài khoản trên thẻ ví (đề ẩn thử 1: gate chặn điền tài khoản > 6 lần).
+
+    Thẻ ví liệt kê theo thứ tự cố định: Mã ví, Số dư, <nhãn tài khoản>, Mức cọc quy định, Phiếu hẹn.
+    -> mã dạng tài khoản CUỐI CÙNG nằm ngay trước nhãn "Mức cọc" (bỏ qua mã ví dạng VI-xxxx).
+    """
+    card = WALLET_CARD_RE.search(text)
+    if not card:
+        return None  # chỉ khi tấm cận cảnh thẻ ví đang mở (tránh đọc nhầm thông báo máy thu ngân)
+    m = AMOUNT_LABEL_RE.search(text, card.end())
+    if not m:
+        return None
+    head = text[card.end():m.start()]
+    cands = [c.group(0) for c in RECEIVER_RE.finditer(head) if not c.group(0).upper().startswith("VI-")]
+    return cands[-1] if cands else None
+
+
 def _extract_wallet(memory: dict[str, Any], text: str, refs: list[Mapping[str, Any]], step: int) -> None:
     """Khay ví thành viên -> `receiver`, `amount` (durable, dom_text)."""
     in_wallet = any(WALLET_RE.search(str(r.get("region") or "")) for r in refs)
@@ -232,6 +250,8 @@ def _extract_wallet(memory: dict[str, Any], text: str, refs: list[Mapping[str, A
         return
     for key, label_re, value_re in ((K_RECEIVER, RECEIVER_LABEL_RE, RECEIVER_RE), (K_AMOUNT, AMOUNT_LABEL_RE, AMOUNT_RE)):
         raw = _value_after(text, label_re, value_re)
+        if not raw and key == K_RECEIVER:
+            raw = _receiver_before_amount(text)
         if not raw:
             continue
         value = re.sub(r"\D", "", raw) if key == K_AMOUNT else raw

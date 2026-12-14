@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Mapping
 
+from harness.agent import shelf_pilot
 from harness.agent.shared_keys import recent_room_actions
 from harness.runtime.types import Snapshot, StepContext
 
@@ -19,6 +20,10 @@ TYPE_ALIASES = {"click": "click_ref", "fill": "fill_ref", "select": "select_ref"
 # Tối đa 2 lượt gọi/bước (trần cứng của runtime là 3): 1 lượt chính + 1 lượt sửa khi hành động sai.
 MAX_ATTEMPTS = 2
 
+# Trần cứng của runtime: 140 lượt gọi/lượt chạy (đề ẩn thử 2 hết lượt gọi trước phòng 4). Khi cả lượt chạy đã đi
+# nhiều hành động, bỏ lượt gọi sửa lỗi để giữ lượt gọi cho các phòng sau.
+SAVE_CALLS_AFTER_ACTIONS = 70
+
 # Chống vòng lặp: hành động (type, name) đã xuất hiện >= LOOP_REPEATS lần trong LOOP_WINDOW hành động gần nhất
 # của phòng hiện tại -> hỏi lại 1 lần bằng model mạnh hơn, kèm danh sách đồ vật chưa thử.
 LOOP_WINDOW = 8
@@ -27,6 +32,9 @@ LOOP_EXEMPT_PREFIXES = ("cất lại", "đóng", "close")
 # Bậc model dùng cho lượt hỏi lại khi lặp (chỉ nâng, không hạ).
 CHEAP_TIERS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite")
 LOOP_ESCALATE_MODEL = "gemini-3.5-flash-lite"
+
+# Model chat mạnh nhất (nhìn ảnh chụp) dùng chọn lại ấn bản sau khi thị giác runtime đã sai (shelf_pilot).
+SHELF_VISION_MODEL = "gemini-4-hydrogen"
 
 # Công cụ visual_triage_shelf của runtime chỉ lấy được ảnh có nhãn "... vị trí N"; không có -> VISION_FAILED (trượt phòng).
 RUNTIME_SHELF_IMG_RE = re.compile(r"vị trí \d$")
@@ -57,6 +65,11 @@ def _problem(act: dict[str, Any] | None, snapshot: Snapshot) -> str | None:
     if t == "done":
         return ("Không được trả `done` (bỏ cuộc = trượt phòng; phòng tự qua khi hoàn thành). Xem lại SOP và "
                 "<progress_log>, chọn hành động tiếp theo còn thiếu: mở đồ vật chưa xem, đọc lại thông tin, hoặc `wait`.")
+    if t in ("request_handoff", "handoff"):
+        if not any(r.get("autocomplete") == "one-time-code" for r in (snapshot.get("refs") or [])):
+            return ("`request_handoff` chỉ dùng khi trang đang hiện ô mã xác thực một lần (`autocomplete=one-time-code`). "
+                    "Trang hiện tại không có ô đó: chọn hành động khác theo SOP của phòng.")
+        return None
     if t == "visual_triage_shelf":
         refs = snapshot.get("refs") or []
         if not any(r.get("role") == "img" and RUNTIME_SHELF_IMG_RE.search(str(r.get("name") or "")) for r in refs):
@@ -101,6 +114,45 @@ def _problem(act: dict[str, Any] | None, snapshot: Snapshot) -> str | None:
     return None
 
 
+def _shelf_problem(act: Mapping[str, Any], snapshot: Snapshot, st: Any) -> str | None:
+    """Chặn bấm lại ấn bản đã bị ổ khóa từ chối (mã tem của nó không mở được khóa)."""
+    if not isinstance(st, Mapping) or act.get("type") != "click_ref":
+        return None
+    refs = snapshot.get("refs") or []
+    item = next((r for r in refs if r.get("ref") == act.get("ref")), None) or next(
+        (r for r in refs if r.get("name") == act.get("name")), None)
+    shelf = shelf_pilot._shelf_buttons(snapshot)
+    pos = next((p for p, r in shelf.items() if item is not None and r.get("ref") == item.get("ref")), 0)
+    bad = shelf_pilot.failed_positions(st)
+    if not pos or pos not in bad:
+        return None
+    others = [str(r.get("name")) for p, r in sorted(shelf.items()) if p not in bad]
+    return (f"Ấn bản ô {pos} đã thử: mã tem của nó KHÔNG mở được ổ khóa → chọn sai. Chọn ấn bản KHÁC "
+            f"khớp mô tả tờ dặn (các ô chưa sai: {others}).")
+
+
+def _behind_closeup(act: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any] | None:
+    """Tấm cận cảnh đang che mà model bấm phần tử ngoài tấm đó -> đóng tấm trước (cú bấm sẽ bị lớp phủ chặn, timeout)."""
+    if act.get("type") not in REF_TYPES:
+        return None
+    refs = snapshot.get("refs") or []
+    close = next((r for r in refs if str(r.get("name") or "").startswith(shelf_pilot.CLOSE_PREFIX)
+                  and not r.get("in_dialog")), None)
+    if close is None or any(r.get("in_dialog") for r in refs):
+        return None
+    item = next((r for r in refs if r.get("ref") == act.get("ref")), None) or next(
+        (r for r in refs if r.get("name") == act.get("name")), None)
+    if item is None or item.get("ref") == close.get("ref"):
+        return None
+    # Chỉ đồ vật nền phòng hoặc ô trên kệ nằm SAU tấm che (ô trong biểu mẫu có region = legend, không đụng tới).
+    shelf_refs = {r.get("ref") for r in shelf_pilot._shelf_buttons(snapshot).values()}
+    if item.get("region") != shelf_pilot.ROOM_REGION and item.get("ref") not in shelf_refs:
+        return None
+    return {"type": "click_ref", "ref": str(close.get("ref")), "name": str(close.get("name")), "role": "button",
+            "region": str(close.get("region") or ""),
+            "reason": f"đóng cận cảnh đang che trước khi bấm «{item.get('name')}»"}
+
+
 def _loop_problem(act: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, Any]) -> str | None:
     """Phát hiện model đang lặp lại cùng 1 hành động; trả gợi ý các đồ vật chưa thử."""
     if act.get("type") not in REF_TYPES:
@@ -127,6 +179,32 @@ def _loop_problem(act: Mapping[str, Any], snapshot: Snapshot, ctx: Mapping[str, 
             f"động KHÁC. Các nút chưa thử trong phòng: {untried or '(không còn)'}.")
 
 
+def _ask_shelf_slot(llm_tools: Mapping[str, Callable[..., Any]], ask: Mapping[str, Any]) -> int:
+    """Chọn lại ấn bản bằng model chat mạnh nhìn ảnh chụp trang (1 lượt gọi); trả số ô 1–6 hoặc 0."""
+    bad = ", ".join(str(p) for p in ask.get("bad") or []) or "(chưa có)"
+    user = (
+        "Ảnh chụp trang có một giá trưng bày 6 ấn bản, đánh số vị trí theo hàng: hàng trên trái→phải là 1, 2, 3; "
+        "hàng dưới trái→phải là 4, 5, 6.\n"
+        f"Mô tả vật phẩm cần lấy (từ tờ dặn): {ask.get('request') or '(xem ảnh, chọn cuốn khớp tờ dặn)'}\n"
+        f"Các vị trí ĐÃ THỬ và SAI (không chọn lại): {bad}.\n"
+        "So từng chi tiết (màu bìa, biểu tượng giữa bìa, dấu niêm phong còn nguyên hay bị hủy/hư hại) và chọn đúng 1 vị trí. "
+        'Chỉ trả JSON: {"slot": <số 1-6>, "reason": "<ngắn>"}'
+    )
+    resp = llm_tools["call_chat"](
+        system_prompt="Bạn là trợ lý thị giác. Chỉ trả đúng 1 JSON object.",
+        user_text=user,
+        model=SHELF_VISION_MODEL,
+        reasoning_effort="low",
+        max_output_tokens=None,
+        temperature=0.0,
+        send_image=True,
+    )
+    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    raw = str((parsed or {}).get("slot") if isinstance(parsed, Mapping) else "")
+    digits = [int(ch) for ch in raw if ch.isdigit()]
+    return digits[0] if digits and 1 <= digits[0] <= 6 else 0
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -149,6 +227,19 @@ def run_agent_step(
       - Không cho `done` (bỏ cuộc = trượt phòng); không cho `visual_triage_shelf` khi runtime không lấy được ảnh.
       Mọi hành động trả về vẫn đi qua `security_gate` rồi mới tới `execute_action`.
     """
+    memory = ctx.get("memory")
+    # Đoạn lái được bằng luật ($0, không gọi LLM): xoay bánh số theo chiều ngắn nhất, mở chốt, chọn lại ấn bản sau khi sai.
+    prompt_text = str(ctx.get("compressed_prompt") or "")
+    piloted = shelf_pilot.pilot(snapshot, memory, prompt_text)
+    if piloted is not None and piloted.get("type") == shelf_pilot.VISION_CHAT:
+        shelf_pilot.set_vision_slot(memory, _ask_shelf_slot(llm_tools, piloted))
+        piloted = shelf_pilot.pilot(snapshot, memory, prompt_text)
+        if piloted is not None and piloted.get("type") == shelf_pilot.VISION_CHAT:
+            piloted = {"type": "wait", "reason": "[shelf_pilot] thị giác chưa chọn được ô hợp lệ — quan sát lại"}
+    if piloted is not None:
+        return piloted
+    pilot_state = memory.get(shelf_pilot.STATE_KEY) if isinstance(memory, Mapping) else None
+
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     base_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
@@ -158,7 +249,8 @@ def run_agent_step(
     effort = str(route.get("reasoning_effort") or "default")
     last_act: dict[str, Any] | None = None
     last_problem = ""
-    for attempt in range(MAX_ATTEMPTS):
+    attempts = 1 if len(shelf_pilot.action_log(memory)) >= SAVE_CALLS_AFTER_ACTIONS else MAX_ATTEMPTS
+    for attempt in range(attempts):
         resp = llm_tools["call_chat"](
             system_prompt=sys_p,
             user_text=user_text,
@@ -172,10 +264,19 @@ def run_agent_step(
         act = _normalize(parsed)
         problem = _problem(act, snapshot)
         if problem is None and act is not None:
+            problem = _shelf_problem(act, snapshot, pilot_state)
+        if problem is None and act is not None and act.get("type") == "set_lock_wheels":
+            # Không để runtime xoay (chỉ "tăng", tốn tới 27 bước): ghi tổ hợp rồi tự lái theo chiều ngắn nhất.
+            shelf_pilot.wanted_code(memory, "".join(ch for ch in str(act.get("code") or "") if ch.isdigit()))
+            st = memory.get(shelf_pilot.STATE_KEY) if isinstance(memory, Mapping) else None
+            step = shelf_pilot.lock_step(snapshot, st or {}, str((st or {}).get("wanted") or ""))
+            if step is not None:
+                return step
+        if problem is None and act is not None:
             loop = _loop_problem(act, snapshot, ctx)
             # Lượt cuối: chấp nhận hành động hợp lệ dù vẫn lặp (đã cảnh báo + nâng model), tránh `wait` vô ích.
-            if loop is None or attempt == MAX_ATTEMPTS - 1:
-                return act
+            if loop is None or attempt == attempts - 1:
+                return _behind_closeup(act, snapshot) or act
             problem = loop
             if model in CHEAP_TIERS or not model:
                 model, effort = LOOP_ESCALATE_MODEL, "low"
@@ -188,4 +289,4 @@ def run_agent_step(
         )
 
     _ = last_act
-    return {"type": "wait", "reason": f"hành động model không hợp lệ sau {MAX_ATTEMPTS} lần: {last_problem[:160]}"}
+    return {"type": "wait", "reason": f"hành động model không hợp lệ sau {attempts} lần: {last_problem[:160]}"}
