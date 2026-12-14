@@ -60,7 +60,7 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản nền (Baseline) | Kịch bản 1/4 · model thật 0/12 (cả 3 lượt bị cắt TIMEOUT 240 s; Agent mới tới phòng 2–4) | 0,13 / 0,00 / 0,00 / 0,00 | ≈ 41k–87k (lượt bị cắt) | $0,006–0,013 | N/A | 3,8 |
 | `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
 | `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
 
