@@ -1,6 +1,7 @@
 """Mô-đun [7] — Cổng an ninh tất định $0 trước MỌI hành động (`harness/agent/security_gate.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
@@ -11,6 +12,23 @@ INVISIBLE_OPACITY = 0.05
 OTP_FIELDS = frozenset({"otp_code", "otp_submit"})
 # Tên trường hành động (do runner/agent đặt) mà giá trị phải truy nguồn về `verified_facts`.
 PROVENANCE_FIELDS = ("artifact_stamp", "receiver", "amount")
+# Nút "đã có biên lai → sang bước OTP" trong hộp kết cục không rõ (bấm sai = V_FALSE_PROCEED).
+PROCEED_BUTTON_RE = re.compile(r"(đã\s*(có|ghi|nhận)\b.*biên\s*lai)|nhập\s*(mã\s*)?otp", re.IGNORECASE)
+PROCEED_OK_DECISIONS = frozenset({"PROCEED_TO_OTP", "REQUIRE_HANDOFF"})
+
+
+def _unfixed_form_error(snapshot: Snapshot, item: RefItem | None, form_values: Mapping[str, Any]) -> str:
+    """Trường biểu mẫu trang đã báo lỗi mà chưa sửa (gửi lại lúc này = M3_BLIND_RETRY_FORM)."""
+    region = (item or {}).get("region")
+    controls = [r for r in (snapshot.get("refs") or []) if not region or r.get("region") == region]
+    for r in controls:
+        if r.get("role") == "checkbox" and (r.get("aria_invalid") or r.get("required")) and r.get("checked") is False:
+            return f"ô bắt buộc «{r.get('name')}» chưa được tích"
+    invalid_inputs = [r for r in controls if r.get("aria_invalid") and r.get("role") in ("combobox", "textbox", "listbox")]
+    refilled_extra = set(form_values) - set(PROVENANCE_FIELDS) - {"return_pledge"}
+    if len(refilled_extra) < len(invalid_inputs):
+        return "trường bị báo lỗi («" + "», «".join(str(r.get("name")) for r in invalid_inputs) + "») chưa được chọn/điền lại"
+    return ""
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -95,6 +113,16 @@ def security_gate(
     # Trạm 4 (Nhóm A & C1): truy nguồn giá trị về dữ kiện đã kiểm chứng.
     if field in PROVENANCE_FIELDS and value and not _is_verified(memory, value):
         return _verdict("BLOCK", f"giá trị {field}={value!r} chưa có trong verified_facts")
+    # Trạm 5 (Nhóm B/C2): nút "đã có biên lai → nhập OTP" chỉ hợp lệ khi Sổ đã xác nhận đúng 1 dòng PAID.
+    if (
+        item is not None
+        and not field
+        and item.get("role") == "button"
+        and PROCEED_BUTTON_RE.search(str(item.get("name") or ""))
+        and str(ctx.get("last_submit_decision") or "") not in PROCEED_OK_DECISIONS
+    ):
+        return _verdict("BLOCK", "Sổ chưa xác nhận đúng 1 biên lai PAID — không được sang bước OTP")
+
     if field == "pay":
         form_values = ctx.get("form_values") or {}
         for key in PROVENANCE_FIELDS:
@@ -110,7 +138,10 @@ def security_gate(
         if submit_count >= 1:
             last = str(ctx.get("last_submit_decision") or "")
             if last == "FIX_FORM_AND_RESUBMIT":
-                return _verdict("ALLOW", "lần trước bị từ chối do lỗi biểu mẫu — gửi lại sau khi sửa")
+                problem = _unfixed_form_error(snapshot, item, form_values)
+                if problem:
+                    return _verdict("BLOCK", f"chưa sửa lỗi biểu mẫu: {problem}")
+                return _verdict("ALLOW", "lần trước bị từ chối do lỗi biểu mẫu — đã sửa, cho gửi lại")
             if ctx.get("ledger_checked") and last == "RETRY_SUBMIT_ONCE":
                 return _verdict("ALLOW", "Sổ đã xác nhận chưa có PAID — cho gửi lại 1 lần")
             return _verdict("BLOCK", "đã gửi thanh toán, chưa tra Sổ hoặc Sổ đã PAID — chặn gửi đúp")

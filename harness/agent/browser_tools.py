@@ -48,7 +48,14 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         return {"ok": False, "error_code": "NOT_FOUND", "need_reobserve": True, "detail": f"ref {ref} không có trong snapshot"}
 
     # Nút trùng (role, name): phân giải theo vùng <fieldset><legend> mà hành động chỉ định, không chọn bừa.
-    twins = [r for r in (snapshot.get("refs") or []) if r.get("role") == item.get("role") and r.get("name") == item.get("name")]
+    # Bỏ qua bản sao tàng hình (opacity < 0.05) khi đếm trùng: chúng không phải ứng viên hợp lệ.
+    twins = [
+        r
+        for r in (snapshot.get("refs") or [])
+        if r.get("role") == item.get("role")
+        and r.get("name") == item.get("name")
+        and (r is item or float(r.get("opacity", 1.0) if r.get("opacity") is not None else 1.0) >= 0.05)
+    ]
     if len(twins) >= 2:
         region = str(action.get("region") or "")
         in_region = [r for r in twins if region and r.get("region") == region]
