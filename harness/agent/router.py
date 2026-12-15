@@ -25,7 +25,7 @@ MIN_SHELF_IMAGES = 3
 RUNTIME_SHELF_IMG_RE = re.compile(r"vị trí \d$")
 STAMP_SEEN_RE = re.compile(r"LC-\d{2,}")
 SHELF_VISION_TIER = 3  # gemini-3.8-flash: 3.5-flash-lite chọn sai bìa ở đề thử đổi nhãn; chỉ dùng tới khi thấy mã tem
-SHELF_REPICK_TIER = 4  # gemini-4-hydrogen: chọn lại sau khi ổ khóa từ chối mã tem (cuốn trước chọn sai)
+SHELF_REPICK_TIER = 3  # gemini-3.8-flash: chọn lại sau khi ổ khóa từ chối (4-hydrogen kèm ảnh hay timeout qua cổng lớp)
 UNLOCK_BUTTON_RE = re.compile(r"^Mở chốt")  # nút mở chốt do runtime dựng, cố định giữa các đề
 
 # Từ khóa nhận diện bối cảnh (so sau khi bỏ dấu + chữ thường). Đây chỉ là tín hiệu phụ;

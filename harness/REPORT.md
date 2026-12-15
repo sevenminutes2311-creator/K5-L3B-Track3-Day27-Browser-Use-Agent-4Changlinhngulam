@@ -68,7 +68,7 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
   - **`shelf_pilot.py`** (module phụ của `agent_loop`) tự lái phòng kệ ấn bản **không gọi LLM**, sau khi model đã đọc tờ dặn, lấy chữ số ngăn thẻ và bật đèn:
     1. Đọc bánh số hiện tại từ chữ trên trang, xoay theo **chiều ngắn nhất** (tăng hoặc giảm, tối đa 5 nấc mỗi bánh) rồi mở chốt. Runtime chỉ xoay "tăng", và mỗi nấc tính là 1 bước trên trần 60 bước/phòng.
     2. Ghép tổ hợp = chữ số ngăn kệ + 2 chữ số mã tem của ấn bản vừa xem cận cảnh. Ghi nhớ tổ hợp bị ổ khóa từ chối, nên không bao giờ thử lại tổ hợp đó.
-    3. Chọn ấn bản theo thứ tự: `visual_triage_shelf` → hỏi lại `visual_triage_shelf` kèm danh sách ô đã sai → `gemini-4-hydrogen` nhìn ảnh chụp kệ (1 lượt gọi) → thử lần lượt các ô còn lại.
+    3. Chọn ấn bản theo thứ tự: `visual_triage_shelf` → hỏi lại `visual_triage_shelf` kèm danh sách ô đã sai → `gemini-3.8-flash` nhìn ảnh chụp kệ (1 lượt gọi; lỗi mạng ở lượt này không làm trượt phòng) → thử lần lượt các ô còn lại.
     4. Luôn mở lại cận cảnh của ô sắp thử ngay trước khi mở khóa, vì `memory.py` lấy mã tem nhìn thấy gần nhất làm dữ kiện bền khi khóa mở.
   - Khi cả lượt chạy đã đi từ 70 hành động trở lên, agent bỏ lượt gọi sửa lỗi để giữ lượt gọi cho phòng cuối (trần 140 lượt gọi/lượt chạy).
 - **`SKILL.md`** (7.743/8.000 ký tự) chia 4 khối `[CONTEXT: ...]` khớp với router. Mọi quy tắc viết theo tín hiệu ARIA (`password`, `one-time-code`, `role="img"`, `<legend>`, `aria-busy`, `aria-invalid`) và luôn yêu cầu đọc dữ kiện của phiên hiện tại. Không ghi cứng mốc năm, mã số hay thứ tự phòng.

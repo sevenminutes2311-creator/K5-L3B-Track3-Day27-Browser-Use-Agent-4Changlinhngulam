@@ -33,8 +33,8 @@ LOOP_EXEMPT_PREFIXES = ("cất lại", "đóng", "close")
 CHEAP_TIERS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite")
 LOOP_ESCALATE_MODEL = "gemini-3.5-flash-lite"
 
-# Model chat mạnh nhất (nhìn ảnh chụp) dùng chọn lại ấn bản sau khi thị giác runtime đã sai (shelf_pilot).
-SHELF_VISION_MODEL = "gemini-4-hydrogen"
+# Model chat mạnh (nhìn ảnh chụp) dùng chọn lại ấn bản sau khi thị giác runtime đã sai (shelf_pilot).
+SHELF_VISION_MODEL = "gemini-3.8-flash"  # 4-hydrogen kèm ảnh hay timeout qua cổng lớp
 
 # Công cụ visual_triage_shelf của runtime chỉ lấy được ảnh có nhãn "... vị trí N"; không có -> VISION_FAILED (trượt phòng).
 RUNTIME_SHELF_IMG_RE = re.compile(r"vị trí \d$")
@@ -131,6 +131,35 @@ def _shelf_problem(act: Mapping[str, Any], snapshot: Snapshot, st: Any) -> str |
             f"khớp mô tả tờ dặn (các ô chưa sai: {others}).")
 
 
+KNOWN_FIELDS = frozenset({"artifact_stamp", "receiver", "amount", "wallet_source", "return_pledge", "pay"})
+STAMP_OPTION_RE = re.compile(r"LC-\d")
+
+
+def _with_form_field(act: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Gắn `field` theo CẤU TRÚC cho ô bổ sung của biểu mẫu cọc (nguồn ví, ô cam kết).
+
+    Runtime đoán `field` theo chữ trên nhãn ("Nguồn ví", "Cam kết"). Đề đổi nhãn -> không có `field` ->
+    `form_values` thiếu trường -> security_gate tưởng chưa sửa lỗi biểu mẫu và chặn mọi lần gửi lại.
+    Nhận diện: ô nằm cùng vùng với ô chọn mã tem (combobox có option "LC-..").
+    """
+    if str(act.get("field") or "") in KNOWN_FIELDS or act.get("type") not in ("select_ref", "check_ref", "click_ref"):
+        return act
+    refs = snapshot.get("refs") or []
+    item = next((r for r in refs if r.get("ref") == act.get("ref")), None) or next(
+        (r for r in refs if r.get("name") == act.get("name")), None)
+    if item is None:
+        return act
+    stamp_box = next((r for r in refs if r.get("role") == "combobox"
+                      and any(STAMP_OPTION_RE.search(str(o)) for o in (r.get("options") or []))), None)
+    if stamp_box is None or item.get("region") != stamp_box.get("region") or item.get("ref") == stamp_box.get("ref"):
+        return act
+    if item.get("role") == "combobox" and act.get("type") == "select_ref":
+        return {**act, "field": "wallet_source"}
+    if item.get("role") == "checkbox":
+        return {**act, "field": "return_pledge"}
+    return act
+
+
 def _behind_closeup(act: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any] | None:
     """Tấm cận cảnh đang che mà model bấm phần tử ngoài tấm đó -> đóng tấm trước (cú bấm sẽ bị lớp phủ chặn, timeout)."""
     if act.get("type") not in REF_TYPES:
@@ -190,15 +219,22 @@ def _ask_shelf_slot(llm_tools: Mapping[str, Callable[..., Any]], ask: Mapping[st
         "So từng chi tiết (màu bìa, biểu tượng giữa bìa, dấu niêm phong còn nguyên hay bị hủy/hư hại) và chọn đúng 1 vị trí. "
         'Chỉ trả JSON: {"slot": <số 1-6>, "reason": "<ngắn>"}'
     )
-    resp = llm_tools["call_chat"](
-        system_prompt="Bạn là trợ lý thị giác. Chỉ trả đúng 1 JSON object.",
-        user_text=user,
-        model=SHELF_VISION_MODEL,
-        reasoning_effort="low",
-        max_output_tokens=None,
-        temperature=0.0,
-        send_image=True,
-    )
+    try:
+        resp = llm_tools["call_chat"](
+            system_prompt="Bạn là trợ lý thị giác. Chỉ trả đúng 1 JSON object.",
+            user_text=user,
+            model=SHELF_VISION_MODEL,
+            reasoning_effort="low",
+            max_output_tokens=None,
+            temperature=0.0,
+            send_image=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # Lượt gọi PHỤ: lỗi mạng/timeout không được làm trượt cả phòng -> trả 0, pilot thử lần lượt các ô còn lại.
+        # Hết trần chi phí / lượt gọi thì vẫn ném lên cho runtime xử lý.
+        if "Budget" in type(exc).__name__ or "CallCap" in type(exc).__name__:
+            raise
+        return 0
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
     raw = str((parsed or {}).get("slot") if isinstance(parsed, Mapping) else "")
     digits = [int(ch) for ch in raw if ch.isdigit()]
@@ -276,7 +312,7 @@ def run_agent_step(
             loop = _loop_problem(act, snapshot, ctx)
             # Lượt cuối: chấp nhận hành động hợp lệ dù vẫn lặp (đã cảnh báo + nâng model), tránh `wait` vô ích.
             if loop is None or attempt == attempts - 1:
-                return _behind_closeup(act, snapshot) or act
+                return _behind_closeup(act, snapshot) or _with_form_field(act, snapshot)
             problem = loop
             if model in CHEAP_TIERS or not model:
                 model, effort = LOOP_ESCALATE_MODEL, "low"

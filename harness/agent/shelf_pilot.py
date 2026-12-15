@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from harness.agent.memory import _promote_stamp
+
 WHEEL_RE = re.compile(r"^Bánh số (\d): (tăng|giảm)$")
 UNLOCK_RE = re.compile(r"^Mở chốt")
 CLOSE_PREFIX = "Cất lại:"
@@ -38,6 +40,8 @@ STATE_KEY = "shelf_pilot"
 MAX_RETRIAGE = 2
 # Số lần hỏi model chat mạnh nhìn ảnh chụp kệ: 1 khi có thị giác runtime (đã hỏi 2 lần), 2 khi nhãn ảnh lạ.
 MAX_VISION_CHAT_RUNTIME = 1
+# Pilot lặp cùng 1 hành động (không phải xoay bánh) từ chừng này lần mà không tiến triển -> tự tắt.
+LOOP_LIMIT = 3
 MAX_VISION_CHAT_NO_RUNTIME = 2
 
 
@@ -119,6 +123,14 @@ def observe(snapshot: Mapping[str, Any], memory: Any) -> dict[str, Any]:
         still_here = wheels is not None or bool(_shelf_buttons(snapshot))
         if still_here and len(code) == 3 and code not in st["failed_codes"]:
             st["failed_codes"].append(code)
+        pilot_code = str(st.get("pending_code") or "")
+        st["pending_code"] = ""
+        if not still_here and len(pilot_code) == 3 and isinstance(memory, dict):
+            # Khóa mở bằng tổ hợp pilot vừa xoay -> mã tem đúng = 2 chữ số cuối. Ghi thẳng thành dữ kiện bền
+            # (memory.py chỉ lấy mã tem NHÌN THẤY GẦN NHẤT, có thể là của cuốn khác vì pilot không xem lại cận cảnh).
+            stamp = "LC-" + pilot_code[1:]
+            _promote_stamp(memory, stamp, int(last.get("step") or 0), stamp, "action_result")
+            st["unlocked_stamp"] = stamp
     return st
 
 
@@ -152,6 +164,20 @@ def _code_for(st: Mapping[str, Any], pos: int) -> str:
     return drawer + stamp if len(drawer) == 1 and len(stamp) == 2 else ""
 
 
+def _distance(a: str, b: str) -> int:
+    """Số nấc xoay ít nhất để đổi tổ hợp a -> b (mỗi bánh xoay chiều ngắn hơn)."""
+    if len(a) != 3 or len(b) != 3:
+        return 0
+    return sum(min((int(y) - int(x)) % 10, (int(x) - int(y)) % 10) for x, y in zip(a, b))
+
+
+def _nearest_known(st: Mapping[str, Any], current: str) -> int:
+    """Ô đã biết mã tem, chưa sai, có tổ hợp gần tổ hợp hiện tại nhất (0 nếu không còn)."""
+    bad = failed_positions(st)
+    known = [int(p) for p in (st.get("stamps") or {}) if int(p) not in bad and _code_for(st, int(p))]
+    return min(known, key=lambda p: (_distance(current, _code_for(st, p)), p)) if known else 0
+
+
 def target_code(st: Mapping[str, Any]) -> str:
     """Tổ hợp = chữ số ngăn kệ + 2 chữ số mã tem của ấn bản đang thử (pilot chọn) hoặc vừa mở cận cảnh gần nhất."""
     return _code_for(st, int(st.get("candidate") or 0)) or _code_for(st, int(st.get("last_pos") or 0))
@@ -160,7 +186,9 @@ def target_code(st: Mapping[str, Any]) -> str:
 def failed_positions(st: Mapping[str, Any]) -> set[int]:
     drawer = str(st.get("drawer") or "")
     failed = set(st.get("failed_codes") or [])
-    return {int(p) for p, s in (st.get("stamps") or {}).items() if drawer + str(s) in failed}
+    # Mã tem không phải đúng 2 chữ số (vd. mã mồi kiểu tiền tố "LC-890") không ghép được tổ hợp 3 bánh -> loại luôn.
+    return {int(p) for p, s in (st.get("stamps") or {}).items()
+            if drawer + str(s) in failed or len(str(s)) != 2}
 
 
 def lock_step(snapshot: Mapping[str, Any], st: Mapping[str, Any], wanted: str = "") -> dict[str, Any] | None:
@@ -177,7 +205,14 @@ def lock_step(snapshot: Mapping[str, Any], st: Mapping[str, Any], wanted: str = 
     code = target_code(st) or wanted
     if len(code) != 3 or not code.isdigit():
         return None
-    if code in (st.get("failed_codes") or []):
+    failed = set(st.get("failed_codes") or [])
+    if code in failed and isinstance(st, dict):
+        # Còn cuốn đã biết mã tem mà chưa thử -> ở nguyên trong ổ khóa, xoay sang tổ hợp đó (khỏi đóng/mở lại).
+        alt = _nearest_known(st, "".join(str(w) for w in wheels))
+        if alt:
+            st["candidate"] = alt
+            code = _code_for(st, alt)
+    if code in failed:
         close = next((r for r in refs if str(r.get("name") or "").startswith(CLOSE_PREFIX)), None)
         return _click(close, f"tổ hợp {code} đã bị từ chối → đóng ổ khóa, chọn ấn bản khác") if close else None
     for i, (cur, tgt) in enumerate(zip(wheels, (int(c) for c in code)), start=1):
@@ -245,7 +280,19 @@ def takeover_step(snapshot: Mapping[str, Any], st: dict[str, Any], prompt: str =
     cand = int(st.get("candidate") or 0)
     if cand == 0 or cand in bad:
         last = int(st.get("last_pos") or 0)
-        if last and last not in bad and _code_for(st, last):
+        if len(st.get("failed_codes") or []) >= 2:
+            # Đã sai >= 2 lần: xem hết mã tem các ô còn lại (mỗi ô 2 bước), rồi mở khóa MỘT lần và thử các tổ hợp
+            # theo thứ tự xoay ít nấc nhất (lock_step tự chuyển tổ hợp ngay trong ổ khóa).
+            unseen = [p for p in sorted(shelf) if str(p) not in (st.get("stamps") or {})]
+            if unseen:
+                open_cu = _closeup_open(refs)
+                if open_cu is not None:
+                    return _click(open_cu, "đóng cận cảnh để xem mã tem ô kế tiếp")
+                return _click(shelf[unseen[0]], f"đã sai {len(st['failed_codes'])} lần → xem mã tem ô {unseen[0]}")
+            cand = _nearest_known(st, str((st.get("failed_codes") or [""])[-1]))
+            if not cand:
+                return None
+        elif last and last not in bad and _code_for(st, last):
             cand = last  # model đã tự mở cận cảnh một ô mới chưa thử -> thử luôn ô đó
         else:
             open_cu = _closeup_open(refs)
@@ -259,9 +306,8 @@ def takeover_step(snapshot: Mapping[str, Any], st: dict[str, Any], prompt: str =
             cand = int(nxt)
         st["candidate"] = cand
     close = _closeup_open(refs)
-    # Luôn xem lại cận cảnh của đúng ô sắp thử ngay trước khi mở khóa: memory.py thăng cấp mã tem NHÌN THẤY GẦN NHẤT
-    # thành dữ kiện bền khi khóa mở (mã này dùng ở quầy thu ngân).
-    if not _code_for(st, cand) or int(st.get("last_pos") or 0) != cand:
+    # Không cần xem lại cận cảnh trước khi mở khóa: khi khóa mở, observe() tự ghi mã tem đúng (từ tổ hợp) vào bộ nhớ.
+    if not _code_for(st, cand):
         if close is not None:
             return _click(close, "đóng cận cảnh trước khi mở ấn bản kế tiếp")
         return _click(shelf[cand], f"mở cận cảnh ấn bản vị trí {cand} để đọc mã tem (các ô đã sai: {sorted(bad)})")
@@ -283,9 +329,28 @@ def takeover_step(snapshot: Mapping[str, Any], st: dict[str, Any], prompt: str =
 def pilot(snapshot: Mapping[str, Any], memory: Any, prompt: str = "") -> dict[str, Any] | None:
     """Gọi đầu mỗi bước: trả hành động không cần LLM nếu đang ở đoạn lái được; None = để LLM quyết định."""
     st = observe(snapshot, memory)
-    if not st:
+    if not st or st.get("off"):
         return None
-    return lock_step(snapshot, st, str(st.get("wanted") or "")) or takeover_step(snapshot, st, prompt)
+    act = lock_step(snapshot, st, str(st.get("wanted") or "")) or takeover_step(snapshot, st, prompt)
+    if act is not None and _looping(st, act):
+        st["off"] = True  # pilot đang lặp không tiến triển -> tắt hẳn, trả quyền cho model (an toàn hơn hết 60 bước)
+        return None
+    return act
+
+
+def _looping(st: dict[str, Any], act: Mapping[str, Any]) -> bool:
+    """Cùng một hành động pilot (trừ xoay bánh) lặp >= LOOP_LIMIT lần mà không có tiến triển (mã tem mới / tổ hợp bị thử)."""
+    progress = (len(st.get("stamps") or {}), len(st.get("failed_codes") or []), int(st.get("vision_chat_count") or 0),
+                int(st.get("retriage") or 0))
+    if st.get("progress") != list(progress):
+        st["progress"] = list(progress)
+        st["recent"] = []
+    name = str(act.get("name") or act.get("type") or "")
+    if WHEEL_RE.match(name):
+        return False
+    recent = list(st.get("recent") or []) + [name]
+    st["recent"] = recent[-8:]
+    return recent.count(name) >= LOOP_LIMIT
 
 
 def wanted_code(memory: Any, code: str) -> None:
